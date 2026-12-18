@@ -9,6 +9,7 @@ from typing import Any
 import ijson
 
 from continuity_mcp.models import CanonicalConversation, CanonicalMessage
+from continuity_mcp.providers.archive import open_conversations
 
 PROVIDER = "chatgpt"
 
@@ -180,9 +181,8 @@ def parse_chatgpt_export(data: Any) -> list[CanonicalConversation]:
     return parsed
 
 def iter_chatgpt_export(path: str | Path) -> Iterator[CanonicalConversation]:
-    """Stream a ChatGPT conversations.json file one conversation at a time."""
-    source = Path(path)
-    with source.open("rb") as handle:
+    """Stream a ChatGPT conversations.json (or export zip) one conversation at a time."""
+    with open_conversations(Path(path)) as handle:
         events = ijson.parse(handle, use_float=True)
         first = next(events, None)
         if first is None or first[:2] != ("", "start_array"):

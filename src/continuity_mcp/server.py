@@ -27,7 +27,13 @@ def archive_status() -> dict[str, Any]:
     return _store().status()
 
 @mcp.tool()
-def archive_search(query: str, limit: int = 10) -> list[dict[str, Any]]:
+def archive_search(
+    query: str,
+    limit: int = 10,
+    provider: str | None = None,
+    after: str | None = None,
+    before: str | None = None,
+) -> list[dict[str, Any]]:
     """Search archived messages and return bounded snippets with source IDs.
 
     Each snippet is at most 1,024 characters; short messages may fit in full.
@@ -35,8 +41,12 @@ def archive_search(query: str, limit: int = 10) -> list[dict[str, Any]]:
     not whole-message completeness; compare with content_length. The character
     window keeps the first match selected by SQLite, not every distant query
     term. Use archive_message or archive_conversation for bounded exact text.
+
+    Optional filters: provider (e.g. "chatgpt", "claude"), and after/before as
+    ISO 8601 dates (UTC if no offset) applied to message creation time;
+    after is inclusive, before is exclusive.
     """
-    return _store().search(query, limit)
+    return _store().search(query, limit, provider=provider, after=after, before=before)
 
 @mcp.tool()
 def archive_conversation(
@@ -71,6 +81,36 @@ def archive_message(
     if result is None:
         return {"found": False, "message_id": message_id}
     return {"found": True, **result}
+
+@mcp.tool()
+def archive_context_window(
+    message_id: str,
+    before: int = 5,
+    after: int = 5,
+    max_chars_per_message: int = 4_000,
+) -> dict[str, Any]:
+    """Return up to 25 messages on each side of one message, in conversation order.
+
+    Use after archive_search to read what led up to and followed a hit.
+    """
+    result = _store().context_window(
+        message_id,
+        before=before,
+        after=after,
+        max_chars_per_message=max_chars_per_message,
+    )
+    if result is None:
+        return {"found": False, "message_id": message_id}
+    return {"found": True, **result}
+
+@mcp.tool()
+def archive_list_conversations(
+    provider: str | None = None,
+    offset: int = 0,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """List conversations, most recently updated first, at most 200 per page."""
+    return _store().list_conversations(provider=provider, offset=offset, limit=limit)
 
 def main() -> None:
     # stdio is the local default. Remote serving stays out of scope until

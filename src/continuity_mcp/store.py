@@ -8,6 +8,7 @@ import sqlite3
 import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -20,6 +21,8 @@ _SEARCH_LIMIT_MAX = 50
 _SEARCH_SNIPPET_CHARS_MAX = 1_024
 _CONVERSATION_LIMIT_MAX = 200
 _MESSAGE_CHARS_MAX = 20_000
+_CONTEXT_WINDOW_MAX = 25
+_LIST_LIMIT_MAX = 200
 
 @dataclass(frozen=True, slots=True)
 class SourceRecord:
@@ -139,6 +142,28 @@ def _fts_query(query: str) -> str:
         raise ValueError("Search query must contain at least one searchable term")
     return " ".join(f'"{term}"' for term in terms)
 
+def _parse_time_bound(value: str | float | None, name: str) -> float | None:
+    """Accept an epoch number or an ISO 8601 date/datetime; naive values are UTC."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError as error:
+        raise ValueError(
+            f"{name} must be an ISO 8601 date such as 2026-01-31 or an epoch number"
+        ) from error
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.timestamp()
+
+
 class ArchiveStore:
     def __init__(self, path: str | Path | None = None):
         self.path = Path(path).expanduser() if path else default_db_path()
@@ -214,6 +239,8 @@ class ArchiveStore:
 
                 CREATE INDEX IF NOT EXISTS idx_messages_conversation
                     ON messages(conversation_id);
+                CREATE INDEX IF NOT EXISTS idx_messages_conv_order
+                    ON messages(conversation_id, created_at, id);
                 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
                     content,
                     content='messages',
@@ -391,6 +418,7 @@ class ArchiveStore:
                     ),
                 )
 
+                rows = []
                 for message in conversation.messages:
                     canonical_message_id = _canonical_message_id(
                         message.provider, message.conversation_id, message.message_id
@@ -408,14 +436,7 @@ class ArchiveStore:
                         )
                         for child_id in message.children_ids
                     ]
-                    conn.execute(
-                        """
-                        INSERT INTO messages(
-                            id, conversation_id, source_message_id,
-                            provider_message_id, role, content,
-                            created_at, updated_at, parent_message_id, children_json
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
+                    rows.append(
                         (
                             canonical_message_id,
                             canonical_conversation_id,
@@ -427,9 +448,19 @@ class ArchiveStore:
                             message.updated_at,
                             parent_message_id,
                             json.dumps(children_ids, separators=(",", ":")),
-                        ),
+                        )
                     )
-                    imported_messages += 1
+                conn.executemany(
+                    """
+                    INSERT INTO messages(
+                        id, conversation_id, source_message_id,
+                        provider_message_id, role, content,
+                        created_at, updated_at, parent_message_id, children_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+                imported_messages += len(rows)
 
                 imported_conversations += 1
 
@@ -478,18 +509,57 @@ class ArchiveStore:
             "imports": import_count,
         }
 
-    def search(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
+    def search(
+        self,
+        query: str,
+        limit: int = 10,
+        *,
+        provider: str | None = None,
+        after: str | float | None = None,
+        before: str | float | None = None,
+    ) -> list[dict[str, Any]]:
         limit = max(1, min(int(limit), _SEARCH_LIMIT_MAX))
         match_query = _fts_query(query)
+        after_ts = _parse_time_bound(after, "after")
+        before_ts = _parse_time_bound(before, "before")
 
+        filters = []
+        filter_params: list[Any] = []
+        if provider:
+            filters.append("c.provider = ?")
+            filter_params.append(provider)
+        if after_ts is not None:
+            filters.append("m.created_at >= ?")
+            filter_params.append(after_ts)
+        if before_ts is not None:
+            filters.append("m.created_at < ?")
+            filter_params.append(before_ts)
+        filter_sql = "".join(f" AND {clause}" for clause in filters)
+        filter_join = (
+            " JOIN messages m ON m.rowid = messages_fts.rowid"
+            " JOIN conversations c ON c.id = m.conversation_id"
+            if filters
+            else ""
+        )
+
+        # Two phases: rank and pick the top rows first, then build snippets
+        # only for those rows instead of for every match.
         # Mark matches only with delimiters absent from every returned message.
         # On collision, grow both delimiters exponentially and retry. This avoids
         # interpreting source control characters as match markup.
-        before, after = "\x01", "\x02"
+        before_mark, after_mark = "\x01", "\x02"
         with self._connect() as conn:
             while True:
                 rows = conn.execute(
-                    """
+                    f"""
+                    WITH top AS (
+                        SELECT messages_fts.rowid AS rowid,
+                               bm25(messages_fts) AS rank
+                        FROM messages_fts{filter_join}
+                        WHERE messages_fts MATCH ?{filter_sql}
+                        ORDER BY rank
+                        LIMIT ?
+                    )
                     SELECT
                         m.id AS message_id,
                         m.conversation_id,
@@ -502,20 +572,25 @@ class ArchiveStore:
                         length(m.content) AS content_length,
                         m.created_at,
                         s.sha256 AS source_sha256
-                    FROM messages_fts
-                    JOIN messages m ON m.rowid = messages_fts.rowid
+                    FROM top
+                    JOIN messages_fts ON messages_fts.rowid = top.rowid
+                    JOIN messages m ON m.rowid = top.rowid
                     JOIN conversations c ON c.id = m.conversation_id
                     JOIN sources s ON s.id = c.source_id
                     WHERE messages_fts MATCH ?
-                    ORDER BY bm25(messages_fts)
-                    LIMIT ?
+                    ORDER BY top.rank, top.rowid
                     """,
-                    (before, after, before, after, match_query, limit),
+                    (
+                        match_query, *filter_params, limit,
+                        before_mark, after_mark, before_mark, after_mark,
+                        match_query,
+                    ),
                 ).fetchall()
                 if not any(row["marker_collision"] for row in rows):
                     break
-                before *= 2
-                after *= 2
+                before_mark *= 2
+                after_mark *= 2
+        before, after = before_mark, after_mark
 
         results = []
         for row in rows:
@@ -650,4 +725,178 @@ class ArchiveStore:
         result["start_char"] = start_char
         result["next_start_char"] = next_start
         result["children_ids"] = json.loads(children_json)
+        return result
+
+    def context_window(
+        self,
+        message_id: str,
+        *,
+        before: int = 5,
+        after: int = 5,
+        max_chars_per_message: int = 4_000,
+    ) -> dict[str, Any] | None:
+        """Return the messages around one message, in conversation order."""
+        before = max(0, min(int(before), _CONTEXT_WINDOW_MAX))
+        after = max(0, min(int(after), _CONTEXT_WINDOW_MAX))
+        max_chars_per_message = max(
+            256, min(int(max_chars_per_message), _MESSAGE_CHARS_MAX)
+        )
+        with self._connect() as conn:
+            anchor = conn.execute(
+                "SELECT conversation_id FROM messages WHERE id = ?", (message_id,)
+            ).fetchone()
+            if anchor is None:
+                return None
+            conversation_id = anchor["conversation_id"]
+            ordered = [
+                row["id"]
+                for row in conn.execute(
+                    """
+                    SELECT id FROM messages
+                    WHERE conversation_id = ?
+                    ORDER BY created_at IS NULL, created_at, id
+                    """,
+                    (conversation_id,),
+                )
+            ]
+            position = ordered.index(message_id)
+            start = max(0, position - before)
+            window_ids = ordered[start:position + after + 1]
+            placeholders = ",".join("?" for _ in window_ids)
+            rows = {
+                row["message_id"]: row
+                for row in conn.execute(
+                    f"""
+                    SELECT id AS message_id, role,
+                           substr(content, 1, ?) AS content,
+                           length(content) AS content_length,
+                           created_at, parent_message_id
+                    FROM messages WHERE id IN ({placeholders})
+                    """,
+                    (max_chars_per_message, *window_ids),
+                )
+            }
+            title = conn.execute(
+                "SELECT title FROM conversations WHERE id = ?", (conversation_id,)
+            ).fetchone()["title"]
+
+        messages = []
+        for window_id in window_ids:
+            item = dict(rows[window_id])
+            item["content_truncated"] = item["content_length"] > max_chars_per_message
+            item["is_anchor"] = window_id == message_id
+            messages.append(item)
+        return {
+            "conversation_id": conversation_id,
+            "title": title,
+            "anchor_message_id": message_id,
+            "anchor_position": position,
+            "message_count": len(ordered),
+            "has_earlier": start > 0,
+            "has_later": position + after + 1 < len(ordered),
+            "messages": messages,
+        }
+
+    def list_conversations(
+        self,
+        *,
+        provider: str | None = None,
+        offset: int = 0,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """Page through conversations, most recently updated first."""
+        offset = max(0, int(offset))
+        limit = max(1, min(int(limit), _LIST_LIMIT_MAX))
+        where = "WHERE c.provider = ?" if provider else ""
+        params: list[Any] = [provider] if provider else []
+        with self._connect() as conn:
+            total = conn.execute(
+                f"SELECT COUNT(*) FROM conversations c {where}", params
+            ).fetchone()[0]
+            rows = conn.execute(
+                f"""
+                SELECT c.id AS conversation_id, c.provider, c.title,
+                       c.created_at, c.updated_at,
+                       (SELECT COUNT(*) FROM messages m
+                        WHERE m.conversation_id = c.id) AS message_count
+                FROM conversations c
+                {where}
+                ORDER BY COALESCE(c.updated_at, c.created_at) IS NULL,
+                         COALESCE(c.updated_at, c.created_at) DESC, c.id
+                LIMIT ? OFFSET ?
+                """,
+                (*params, limit, offset),
+            ).fetchall()
+        return {
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "has_more": offset + len(rows) < total,
+            "conversations": [dict(row) for row in rows],
+        }
+
+    def verify(self) -> dict[str, Any]:
+        """Check stored source bytes against their hashes and the FTS index."""
+        missing: list[str] = []
+        mismatched: list[str] = []
+        with self._connect() as conn:
+            sources = conn.execute("SELECT sha256 FROM sources ORDER BY id").fetchall()
+            for row in sources:
+                blob = self.sources_dir / f"{row['sha256']}.blob"
+                if not blob.is_file():
+                    missing.append(row["sha256"])
+                    continue
+                digest = hashlib.sha256()
+                with blob.open("rb") as handle:
+                    for block in iter(lambda: handle.read(1024 * 1024), b""):
+                        digest.update(block)
+                if digest.hexdigest() != row["sha256"]:
+                    mismatched.append(row["sha256"])
+            try:
+                conn.execute(
+                    "INSERT INTO messages_fts(messages_fts, rank) VALUES ('integrity-check', 1)"
+                )
+                fts_ok, fts_error = True, None
+            except sqlite3.DatabaseError as error:
+                fts_ok, fts_error = False, str(error)
+        return {
+            "ok": not missing and not mismatched and fts_ok,
+            "sources_checked": len(sources),
+            "missing_sources": missing,
+            "mismatched_sources": mismatched,
+            "fts_ok": fts_ok,
+            "fts_error": fts_error,
+        }
+
+    def rebuild_fts(self) -> dict[str, Any]:
+        """Rebuild the derived full-text index from canonical messages."""
+        with self._connect() as conn:
+            conn.execute("INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')")
+            count = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        return {"rebuilt": True, "messages_indexed": count}
+
+    def conversation_messages(self, conversation_id: str) -> dict[str, Any] | None:
+        """Full, unbounded conversation text for local CLI export (never MCP)."""
+        with self._connect() as conn:
+            conversation = conn.execute(
+                """
+                SELECT c.id AS conversation_id, c.provider, c.title,
+                       c.created_at, c.updated_at, s.sha256 AS source_sha256
+                FROM conversations c JOIN sources s ON s.id = c.source_id
+                WHERE c.id = ?
+                """,
+                (conversation_id,),
+            ).fetchone()
+            if conversation is None:
+                return None
+            messages = conn.execute(
+                """
+                SELECT id AS message_id, role, content, created_at
+                FROM messages WHERE conversation_id = ?
+                ORDER BY created_at IS NULL, created_at, id
+                """,
+                (conversation_id,),
+            ).fetchall()
+        result = dict(conversation)
+        result["messages"] = [dict(row) for row in messages]
         return result
