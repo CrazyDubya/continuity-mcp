@@ -38,7 +38,19 @@ def _build_parser() -> argparse.ArgumentParser:
             help="Rebuild canonical records even if this exact source was imported before",
         )
 
+    diff = subcommands.add_parser(
+        "diff-import",
+        help="Preview what importing an export would add or change, without writing",
+    )
+    diff.add_argument("path", type=Path)
+    diff.add_argument("--provider", choices=sorted(p for p, _, _ in _IMPORTERS.values()),
+                      default="chatgpt", help="Which export format (default: chatgpt)")
+
     subcommands.add_parser("status", help="Show local archive status")
+    subcommands.add_parser(
+        "stats",
+        help="Per-provider counts and date ranges, plus source and database sizes",
+    )
     subcommands.add_parser(
         "verify",
         help="Check stored source files against their hashes and the search index",
@@ -109,6 +121,15 @@ def main() -> None:
 
     if args.command == "status":
         print(json.dumps(store.status(), indent=2))
+        return
+
+    if args.command == "stats":
+        print(json.dumps(store.stats(), indent=2))
+        return
+
+    if args.command == "diff-import":
+        iterator = {p: it for p, it, _ in _IMPORTERS.values()}[args.provider]
+        print(json.dumps(store.diff_import(iterator(args.path), args.provider), indent=2))
         return
 
     if args.command == "verify":

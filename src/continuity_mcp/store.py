@@ -165,10 +165,17 @@ def _parse_time_bound(value: str | float | None, name: str) -> float | None:
 
 
 class ArchiveStore:
-    def __init__(self, path: str | Path | None = None):
+    def __init__(self, path: str | Path | None = None, *, read_only: bool = False):
         self.path = Path(path).expanduser() if path else default_db_path()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         self.sources_dir = self.path.parent / "sources"
+        # Read-only stores (the MCP server) open an existing archive with
+        # mode=ro + query_only so SQLite itself refuses writes. A missing
+        # archive is still created once, so a fresh server has a schema to read.
+        self.read_only = False
+        if read_only and self.path.exists():
+            self.read_only = True
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
 
         if os.name != "nt":
             fd = os.open(self.path, os.O_CREAT | os.O_WRONLY, 0o600)
@@ -179,12 +186,20 @@ class ArchiveStore:
 
         if os.name != "nt" and self.sources_dir.exists():
             self.sources_dir.chmod(0o700)
+        self.read_only = read_only
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path, timeout=5.0)
+        if self.read_only:
+            uri = self.path.resolve().as_uri() + "?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        else:
+            conn = sqlite3.connect(self.path, timeout=5.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA busy_timeout = 5000")
+        if self.read_only:
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("PRAGMA temp_store = MEMORY")
         return conn
 
     def _initialize(self) -> None:
@@ -833,6 +848,99 @@ class ArchiveStore:
             "limit": limit,
             "has_more": offset + len(rows) < total,
             "conversations": [dict(row) for row in rows],
+        }
+
+    def diff_import(
+        self, conversations: Iterable[CanonicalConversation], provider: str
+    ) -> dict[str, int]:
+        """Preview an import: count what it would add or change, writing nothing."""
+        new_conversations = updated_conversations = unchanged_conversations = 0
+        new_messages = 0
+        with self._connect() as conn:
+            for conversation in conversations:
+                _validate_conversation(conversation, provider)
+                conversation_id = _canonical_conversation_id(
+                    conversation.provider, conversation.conversation_id
+                )
+                existing = conn.execute(
+                    "SELECT canonical_sha256 FROM conversations WHERE id = ?",
+                    (conversation_id,),
+                ).fetchone()
+                if existing is None:
+                    new_conversations += 1
+                    new_messages += len(conversation.messages)
+                    continue
+                if existing["canonical_sha256"] == _conversation_fingerprint(conversation):
+                    unchanged_conversations += 1
+                    continue
+                updated_conversations += 1
+                known = {
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT id FROM messages WHERE conversation_id = ?",
+                        (conversation_id,),
+                    )
+                }
+                new_messages += sum(
+                    1
+                    for message in conversation.messages
+                    if _canonical_message_id(
+                        message.provider, message.conversation_id, message.message_id
+                    )
+                    not in known
+                )
+        return {
+            "new_conversations": new_conversations,
+            "updated_conversations": updated_conversations,
+            "unchanged_conversations": unchanged_conversations,
+            "new_messages": new_messages,
+        }
+
+    def stats(self) -> dict[str, Any]:
+        """Per-provider counts and date ranges, plus on-disk sizes."""
+        with self._connect() as conn:
+            providers = {}
+            for row in conn.execute(
+                """
+                SELECT c.provider AS provider,
+                       COUNT(DISTINCT c.id) AS conversations,
+                       MIN(c.updated_at) AS first_updated,
+                       MAX(c.updated_at) AS last_updated
+                FROM conversations c
+                GROUP BY c.provider
+                ORDER BY c.provider
+                """
+            ):
+                providers[row["provider"]] = {
+                    "conversations": row["conversations"],
+                    "messages": 0,
+                    "first_updated_at": row["first_updated"],
+                    "last_updated_at": row["last_updated"],
+                }
+            for row in conn.execute(
+                """
+                SELECT c.provider AS provider, COUNT(*) AS messages
+                FROM messages m JOIN conversations c ON c.id = m.conversation_id
+                GROUP BY c.provider
+                """
+            ):
+                providers.setdefault(row["provider"], {"conversations": 0})["messages"] = row["messages"]
+        blob_bytes = 0
+        blob_files = 0
+        if self.sources_dir.is_dir():
+            for blob in self.sources_dir.glob("*.blob"):
+                blob_files += 1
+                blob_bytes += blob.stat().st_size
+        db_bytes = sum(
+            candidate.stat().st_size
+            for candidate in (self.path, Path(f"{self.path}-wal"))
+            if candidate.exists()
+        )
+        return {
+            "providers": providers,
+            "source_files": blob_files,
+            "source_bytes": blob_bytes,
+            "database_bytes": db_bytes,
         }
 
     def verify(self) -> dict[str, Any]:

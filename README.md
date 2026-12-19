@@ -77,6 +77,8 @@ Maintenance commands, all local CLI only (never MCP tools):
 continuity verify            # re-hash stored sources and check the FTS index; exits 1 on any problem
 continuity rebuild-fts       # rebuild the derived search index from canonical messages
 continuity export-markdown chatgpt:CONVERSATION_ID -o conversation.md
+continuity stats             # per-provider counts and date ranges, source and database sizes
+continuity diff-import new-export.zip --provider chatgpt   # preview an import without writing
 ```
 
 Run the MCP server over stdio:
@@ -90,6 +92,8 @@ Or inspect it with the official MCP tooling:
 ```bash
 mcp dev src/continuity_mcp/server.py
 ```
+
+The server opens the archive read-only (`mode=ro` with `PRAGMA query_only`), so SQLite itself rejects writes from MCP tools, and imports can run alongside it.
 
 The project targets the current stable v2 line of the official Python MCP SDK.
 
