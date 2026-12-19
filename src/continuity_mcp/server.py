@@ -19,7 +19,8 @@ mcp = MCPServer(
 
 @cache
 def _store() -> ArchiveStore:
-    return ArchiveStore()
+    # The MCP tools only read, so open the archive read-only.
+    return ArchiveStore(read_only=True)
 
 @mcp.tool()
 def archive_status() -> dict[str, Any]:
