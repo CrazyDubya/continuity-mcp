@@ -134,6 +134,16 @@ def _conversation_fingerprint(conversation: CanonicalConversation) -> str:
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
+# Message columns compared on re-import, in the order they are stored.
+_MESSAGE_VALUE_COLUMNS = (
+    "source_message_id, provider_message_id, role, content, "
+    "created_at, updated_at, parent_message_id, children_json"
+)
+_MESSAGE_UPDATE_SET = ", ".join(
+    f"{column.strip()} = ?" for column in _MESSAGE_VALUE_COLUMNS.split(",")
+)
+
+
 def _fts_query(query: str) -> str:
     # Quote normalized lexical terms so user input cannot become FTS operators
     # while retaining precise AND semantics for baseline retrieval.
@@ -404,10 +414,22 @@ class ArchiveStore:
                     unchanged_conversations += 1
                     continue
 
-                conn.execute(
-                    "DELETE FROM messages WHERE conversation_id = ?",
-                    (canonical_conversation_id,),
-                )
+                existing_messages: dict[str, tuple[Any, ...]] = {}
+                if force_reimport:
+                    # --force rebuilds every canonical row from scratch.
+                    conn.execute(
+                        "DELETE FROM messages WHERE conversation_id = ?",
+                        (canonical_conversation_id,),
+                    )
+                elif existing is not None:
+                    existing_messages = {
+                        row[0]: tuple(row[1:])
+                        for row in conn.execute(
+                            f"SELECT id, {_MESSAGE_VALUE_COLUMNS} FROM messages"
+                            " WHERE conversation_id = ?",
+                            (canonical_conversation_id,),
+                        )
+                    }
                 conn.execute(
                     """
                     INSERT INTO conversations(
@@ -465,6 +487,28 @@ class ArchiveStore:
                             json.dumps(children_ids, separators=(",", ":")),
                         )
                     )
+                # A changed conversation is usually an old thread with a few new
+                # messages. Only write rows that are new or differ, and drop rows
+                # that are gone, so unchanged history doesn't churn the FTS index.
+                new_ids = {row[0] for row in rows}
+                stale_ids = [mid for mid in existing_messages if mid not in new_ids]
+                if stale_ids:
+                    conn.executemany(
+                        "DELETE FROM messages WHERE id = ?",
+                        [(mid,) for mid in stale_ids],
+                    )
+                inserts = [row for row in rows if row[0] not in existing_messages]
+                updates = [
+                    row[2:] + (row[0],)
+                    for row in rows
+                    if row[0] in existing_messages
+                    and existing_messages[row[0]] != tuple(row[2:])
+                ]
+                if updates:
+                    conn.executemany(
+                        f"UPDATE messages SET {_MESSAGE_UPDATE_SET} WHERE id = ?",
+                        updates,
+                    )
                 conn.executemany(
                     """
                     INSERT INTO messages(
@@ -473,9 +517,9 @@ class ArchiveStore:
                         created_at, updated_at, parent_message_id, children_json
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    rows,
+                    inserts,
                 )
-                imported_messages += len(rows)
+                imported_messages += len(inserts) + len(updates)
 
                 imported_conversations += 1
 
@@ -483,6 +527,9 @@ class ArchiveStore:
                 "INSERT INTO imports(source_id) VALUES (?)",
                 (source_id,),
             )
+            if imported_conversations:
+                # Refresh planner statistics after the archive actually changed.
+                conn.execute("PRAGMA optimize")
 
         return {
             "conversations": imported_conversations,
@@ -988,7 +1035,8 @@ class ArchiveStore:
         with self._connect() as conn:
             conversation = conn.execute(
                 """
-                SELECT c.id AS conversation_id, c.provider, c.title,
+                SELECT c.id AS conversation_id, c.provider,
+                       c.source_conversation_id, c.title,
                        c.created_at, c.updated_at, s.sha256 AS source_sha256
                 FROM conversations c JOIN sources s ON s.id = c.source_id
                 WHERE c.id = ?
@@ -999,12 +1047,18 @@ class ArchiveStore:
                 return None
             messages = conn.execute(
                 """
-                SELECT id AS message_id, role, content, created_at
+                SELECT id AS message_id, source_message_id, provider_message_id,
+                       role, content, created_at, updated_at,
+                       parent_message_id, children_json
                 FROM messages WHERE conversation_id = ?
                 ORDER BY created_at IS NULL, created_at, id
                 """,
                 (conversation_id,),
             ).fetchall()
         result = dict(conversation)
-        result["messages"] = [dict(row) for row in messages]
+        result["messages"] = []
+        for row in messages:
+            item = dict(row)
+            item["children_ids"] = json.loads(item.pop("children_json"))
+            result["messages"].append(item)
         return result
