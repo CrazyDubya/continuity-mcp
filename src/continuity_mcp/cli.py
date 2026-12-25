@@ -66,6 +66,13 @@ def _build_parser() -> argparse.ArgumentParser:
     export.add_argument("conversation_id")
     export.add_argument("-o", "--output", type=Path, default=None,
                         help="Output file (default: stdout)")
+    export_json = subcommands.add_parser(
+        "export-json",
+        help="Write one conversation's stored records as JSON, with every field kept",
+    )
+    export_json.add_argument("conversation_id")
+    export_json.add_argument("-o", "--output", type=Path, default=None,
+                             help="Output file (default: stdout)")
     return parser
 
 
@@ -153,6 +160,18 @@ def main() -> None:
             print(text)
         else:
             args.output.write_text(text, encoding="utf-8")
+        return
+
+    if args.command == "export-json":
+        conversation = store.conversation_messages(args.conversation_id)
+        if conversation is None:
+            print(f"Conversation not found: {args.conversation_id}", file=sys.stderr)
+            raise SystemExit(1)
+        text = json.dumps(conversation, ensure_ascii=False, indent=2, sort_keys=True)
+        if args.output is None:
+            print(text)
+        else:
+            args.output.write_text(text + "\n", encoding="utf-8")
         return
 
     raise SystemExit(f"Unknown command: {args.command}")
